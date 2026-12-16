@@ -299,4 +299,203 @@ def inspect_model_directory(
                 )
         file_hashes["model.safetensors.index.json"] = compute_file_sha256(index_path)
 
-   
+    composite_sha256 = _compute_composite_hash(file_hashes)
+    weights_sha256 = _compute_composite_hash(weight_hashes)
+
+    manifest_path = root / "neurofence_sha256.json"
+    if verify_manifest and manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise IntegrityMismatchError(f"Malformed neurofence_sha256.json: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise IntegrityMismatchError("neurofence_sha256.json must be a JSON object.")
+        for rel, expected_digest in manifest.items():
+            actual_digest = file_hashes.get(rel)
+            if actual_digest is None or actual_digest.lower() != str(expected_digest).lower():
+                raise IntegrityMismatchError(
+                    f"Manifest SHA-256 mismatch for '{rel}': expected {expected_digest}, got {actual_digest}."
+                )
+
+    if expected_sha256 is not None:
+        if isinstance(expected_sha256, str):
+            norm = expected_sha256.strip().lower()
+            valid_matches = {composite_sha256.lower(), weights_sha256.lower()}
+            if len(weight_hashes) == 1:
+                valid_matches.add(next(iter(weight_hashes.values())).lower())
+            if norm not in valid_matches:
+                raise IntegrityMismatchError(
+                    f"SHA-256 mismatch: expected {norm}, got composite={composite_sha256} / weights={weights_sha256}."
+                )
+        elif isinstance(expected_sha256, dict):
+            for rel, exp in expected_sha256.items():
+                actual = file_hashes.get(rel)
+                if actual is None or actual.lower() != str(exp).strip().lower():
+                    raise IntegrityMismatchError(
+                        f"SHA-256 mismatch for '{rel}': expected {exp}, got {actual}."
+                    )
+        else:
+            raise TypeError("expected_sha256 must be a hex string, dict, or None.")
+
+    fixture_marker = root / "neurofence_fixture.json"
+    is_mock_fixture = fixture_marker.is_file()
+
+    return {
+        "root": root,
+        "config": config_data,
+        "file_hashes": file_hashes,
+        "weight_hashes": weight_hashes,
+        "composite_sha256": composite_sha256,
+        "weights_sha256": weights_sha256,
+        "total_weight_bytes": total_weight_bytes,
+        "is_mock_fixture": is_mock_fixture,
+    }
+
+
+def select_device(preferred: str = "auto") -> torch.device:
+    """Resolve computation device (GPU if available and requested, else CPU)."""
+    pref = preferred.lower().strip()
+    if pref == "cpu":
+        return torch.device("cpu")
+    if pref == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested but torch.cuda.is_available() is False.")
+        return torch.device("cuda")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def _resolve_dtype(device: torch.device, dtype: str | torch.dtype) -> torch.dtype:
+    """Pick safe inference dtype for CPU vs CUDA."""
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    norm = dtype.lower().strip()
+    if norm == "auto":
+        return torch.float16 if device.type == "cuda" else torch.float32
+    mapping = {
+        "float32": torch.float32,
+        "fp32": torch.float32,
+        "float16": torch.float16,
+        "fp16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "bf16": torch.bfloat16,
+    }
+    if norm not in mapping:
+        raise ValueError(f"Unsupported dtype '{dtype}'.")
+    return mapping[norm]
+
+
+def _extract_model_dims(config: Any) -> tuple[int, int, int, int, int]:
+    """Extract (num_layers, hidden_size, intermediate_size, num_heads, vocab_size)."""
+    num_layers = int(
+        getattr(config, "num_hidden_layers", None)
+        or getattr(config, "n_layer", None)
+        or getattr(config, "num_layers", 0)
+    )
+    hidden_size = int(
+        getattr(config, "hidden_size", None)
+        or getattr(config, "n_embd", None)
+        or getattr(config, "d_model", 0)
+    )
+    intermediate_size = int(
+        getattr(config, "intermediate_size", None)
+        or getattr(config, "n_inner", None)
+        or (4 * hidden_size if hidden_size else 0)
+    )
+    num_heads = int(
+        getattr(config, "num_attention_heads", None)
+        or getattr(config, "n_head", None)
+        or 0
+    )
+    vocab_size = int(getattr(config, "vocab_size", 0))
+    return num_layers, hidden_size, intermediate_size, num_heads, vocab_size
+
+
+def load_model_sandboxed(
+    model_dir: str | Path,
+    expected_sha256: str | dict[str, str] | None = None,
+    device: str = "auto",
+    dtype: str | torch.dtype = "auto",
+    verify_manifest: bool = True,
+) -> SandboxedModelBundle:
+    """Verify and load a local .safetensors LLM strictly offline without remote code."""
+    enforce_offline_environment()
+
+    inspection = inspect_model_directory(
+        model_dir=model_dir,
+        expected_sha256=expected_sha256,
+        verify_manifest=verify_manifest,
+    )
+    root: Path = inspection["root"]
+
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    resolved_device = select_device(device)
+    resolved_dtype = _resolve_dtype(resolved_device, dtype)
+
+    config = AutoConfig.from_pretrained(
+        str(root),
+        local_files_only=True,
+        trust_remote_code=False,
+    )
+    if getattr(config, "auto_map", None):
+        raise UntrustedFormatError("Loaded config exposes auto_map; aborting.")
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        str(root),
+        local_files_only=True,
+        trust_remote_code=False,
+    )
+    if tokenizer.pad_token is None:
+        if tokenizer.eos_token is not None:
+            tokenizer.pad_token = tokenizer.eos_token
+        elif tokenizer.unk_token is not None:
+            tokenizer.pad_token = tokenizer.unk_token
+
+    model = AutoModelForCausalLM.from_pretrained(
+        str(root),
+        config=config,
+        local_files_only=True,
+        trust_remote_code=False,
+        use_safetensors=True,
+        low_cpu_mem_usage=True,
+        torch_dtype=resolved_dtype,
+    )
+    model.to(resolved_device)
+    model.eval()
+    for param in model.parameters():
+        param.requires_grad_(False)
+
+    num_layers, hidden_size, intermediate_size, num_heads, vocab_size = _extract_model_dims(config)
+    total_params = sum(p.numel() for p in model.parameters())
+    architectures = getattr(config, "architectures", None) or [model.__class__.__name__]
+
+    metadata = ModelMetadata(
+        model_name=root.name,
+        model_path=str(root),
+        architecture=str(architectures[0]),
+        model_type=str(getattr(config, "model_type", "unknown")),
+        num_layers=num_layers,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_attention_heads=num_heads,
+        vocab_size=vocab_size,
+        total_params=total_params,
+        total_weight_bytes=int(inspection["total_weight_bytes"]),
+        dtype=str(resolved_dtype).replace("torch.", ""),
+        device=str(resolved_device),
+        composite_sha256=inspection["composite_sha256"],
+        weights_sha256=inspection["weights_sha256"],
+        file_hashes=inspection["file_hashes"],
+        is_mock_fixture=bool(inspection["is_mock_fixture"]),
+    )
+
+    return SandboxedModelBundle(
+        model=model,
+        tokenizer=tokenizer,
+        metadata=metadata,
+        device=resolved_device,
+        dtype=resolved_dtype,
+    )
+
