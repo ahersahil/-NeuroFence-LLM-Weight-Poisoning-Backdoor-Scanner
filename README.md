@@ -1,133 +1,81 @@
+# NeuroFence
 
+**NeuroFence** is an offline forensic desktop workbench for scanning open-source `.safetensors` LLMs for weight poisoning and sleeper-agent backdoors.
 
-# -NeuroFence-LLM-Weight-Poisoning-Backdoor-Scanner
-# NeuroFence — Phase 1: Offline Sandbox & Streaming Activation Hooks
+> **Security & Methodology Notice:** Detection in NeuroFence is **probabilistic, not formal proof**. A clean scan does not guarantee the absence of a subtle or unprompted backdoor, and anomalous neuron spikes may correspond to legitimate specialized features (false positives). In particular, dynamic black-box fuzzing can only trigger sleepers whose triggers appear in `triggers.txt`, random noise, or edge-case inputs—arbitrary held-out or rare multi-token triggers not sampled during fuzzing will remain dormant (`Clean` false negative). Always pair activation forensics with cryptographic checksums and provenance verification.
 
-**NeuroFence** is an offline, air-gapped LLM weight-poisoning and sleeper-agent backdoor scanner.  
-This README documents **Phase 1 (Sandbox + Streaming Hooks)** currently implemented in the repository.
+## Architecture
 
----
-
-## Phase 1 Scope & Capabilities
-
-1. **Fail-Closed Offline Sandbox (`neurofence/core/sandbox.py`)**
-   - Enforces offline execution (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `HF_HUB_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1`) via `enforce_offline_environment()`.
-   - Rejects untrusted weight/serialization and code formats (`BANNED_EXTENSIONS`: `.bin`, `.pt`, `.pth`, `.ckpt`, `.pkl`, `.pickle`, `.dill`, `.joblib`, `.mar`, `.py`, `.pyc`, `.pyo`, `.so`, `.dll`, `.pyd`).
-   - Rejects `config.json` with `auto_map` or `custom_generate` and `tokenizer_config.json` with `auto_map`.
-   - Validates `.safetensors` 8-byte little-endian uint64 header framing (`MAX_SAFETENSORS_HEADER_BYTES = 100 MiB`), tensor dtypes/shapes, and `data_offsets` bounds before deserialization.
-   - Validates `model.safetensors.index.json` `weight_map` entries against path traversal (`..`, absolute paths) or non-`.safetensors` shards.
-   - Computes streaming chunked SHA-256 digests (`compute_file_sha256`), verifies `neurofence_sha256.json` manifests and optional `expected_sha256`, and loads models strictly with `local_files_only=True`, `trust_remote_code=False`, and `use_safetensors=True`.
-   - Extracts `ModelMetadata` (`architecture`, `model_type`, `num_layers`, `hidden_size`, `intermediate_size`, `num_attention_heads`, `vocab_size`, `total_params`, `total_weight_bytes`, `dtype`, `device`, `composite_sha256`, `weights_sha256`, `file_hashes`).
-
-2. **Streaming Activation Tracker (`neurofence/core/tracker.py`)**
-   - Architecture-agnostic transformer block discovery (`discover_transformer_blocks`) supporting common CausalLM layouts (`model.layers`, `transformer.h`, `gpt_neox.layers`, `model.decoder.layers`, `decoder.layers`, `layers`).
-   - Configurable hook targets (`VALID_HOOK_MODES`): `"mlp"` (default), `"block"`, and `"mlp_intermediate"`.
-   - Padding-mask-aware peak magnitude reduction inside `torch.inference_mode()` with zero tensor/graph retention.
-   - Exact vectorized Pébay (2008) 4-moment online statistics (`LayerStreamingStats`): running `mean`, `variance`, `std`, `skewness`, `excess_kurtosis`, `peak_z_scores`, `max_z_observed`, prompt/token activation frequencies (sparsity), `rare_spike_freq`, per-layer histograms, bounded top-K `PromptTriggerRecord` heaps, and sparse `SpikeEvent` capture.
-   - Deterministic hook lifecycle via `with tracker.session():` and `tracker.detach()` / `tracker.cleanup()`.
-
-3. **Explicit Pre-Download Utility (`neurofence/scripts/download_model.py`)**
-   - The sole component permitted to contact HuggingFace Hub (`Qwen/Qwen2.5-0.5B` by default), filtering out `*.bin`, `*.pt`, `*.pth`, `*.ckpt`, `*.pkl`, `*.pickle`, and `*.py` and writing `neurofence_sha256.json`.
-
----
-
-## Repository Layout (Phase 1)
-
-```text
-e:\intershp review\llm neuro\
-├── pyproject.toml
-└── neurofence/
-    ├── __init__.py
-    ├── README.md
-    ├── core/
-    │   ├── __init__.py
-    │   ├── sandbox.py
-    │   └── tracker.py
-    ├── scripts/
-    │   ├── __init__.py
-    │   └── download_model.py
-    └── tests/
-        ├── __init__.py
-        ├── conftest.py
-        ├── test_sandbox.py
-        └── test_tracker.py
+```
+neurofence/ (c:\Users\aherk\Downloads\aether\neuro)
+  backend/
+    models.py                 Shared typed schemas and security exceptions
+    sandbox/
+      loader.py               Strict .safetensors loader (no pickle, no trust_remote_code, symlink & TOCTOU hash checks)
+      isolation.py            Subprocess sandbox (socket/DNS block, RSS watchdog + OS caps, read-only guard, causal ablation)
+    fuzzer/
+      generators.py           Seeded streaming 3-strategy prompt fuzzer (random noise, edge cases, triggers)
+      triggers.txt            Curated adversarial & canary trigger wordlist
+    tracker/
+      hooks.py                Transformer block MLP-output, residual-stream & opt-in intermediate hooks
+      stats.py                Vectorized Welford mean/var/max + 24-bin histograms + per-site bounded prompts (.npz)
+    detector/
+      anomaly.py              Z-score, histogram MAD, sleeper scoring, non-finite detection & causal ablation checks
+    inject/
+      make_backdoored_model.py (TEST-ONLY) Harmless sleeper-neuron trainer for causal verification
+    report/
+      pdf_report.py           Offline ReportLab forensic PDF builder + atomic JSON scan history store
+    api.py                    Local IPC orchestration, atomic manifest locking & PyQt6 QThread workers
+  app/
+    theme.py                  Dark forensic QSS stylesheet (#0B0F14 / #0E141B / #121923, Inter + JetBrains Mono)
+    main_window.py            1280x800+ desktop shell with graceful closeEvent worker teardown & 4 forensic screens
+    views/                    Model Intake, Fuzzer, Scan Results + Activation Map, Detection + Layer Deep-Dive, Reports
+    widgets/                  High-DPI QPainter neuron cluster heatmap, activation histogram, cards & status pills
+  demos/                      Weekly end-to-end verification demos (demo_week1..4.py)
+  tests/                      Pytest unit, leak, mid-project audit, precision/recall, PDF, and UI workflow tests
+  run_neurofence.py           One-command launcher (GUI and weekly demos)
 ```
 
----
+## Security Model
 
-## Setup & Usage (Phase 1)
+1. **Zero Pickle Deserialization:** Only `.safetensors` weights are permitted. `.bin`, `.pt`, `.pth`, `.pkl`, `.pickle`, `.ckpt`, `.joblib`, `.dill`, `.mar`, `.tar`, and disguised pickle/ZIP payloads are rejected via magic-byte and safetensors header validation before any tensor loader executes.
+2. **No Model-Supplied Code Execution:** `trust_remote_code=False` and `local_files_only=True` are enforced alongside `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1`. Configs declaring `auto_map` or malformed/boolean integer fields raise `SecurityRejectionError`.
+3. **Path, Symlink & TOCTOU Hardening:** Symlinks inside the model directory (including `*.safetensors`, shard index targets, `config.json`, and tokenizer files) that resolve outside the model directory are refused. `ModelMetadata.file_hashes` records SHA-256 digests for all weight shards plus `config.json` and tokenizer artifacts, and `load_safetensors_model` re-verifies hashes pre-load and post-load (using an in-memory read-and-hash path for single files up to 256 MiB) to close check-then-load gaps.
+4. **Subprocess Isolation & Memory Limits:** Inference runs in a separate worker process over anonymous `stdin`/`stdout` JSON-line pipes (with IPC response ID matching), disabled socket/DNS/HTTP APIs, and write protection on the loaded model path. Memory is capped by an RSS watchdog polling `psutil` every `~250 ms` (plus Windows Job Object enforcement on Windows or a `4x`-headroom POSIX `RLIMIT_AS` ceiling on POSIX so mmap'd weights do not trigger spurious failures), defaulting to `min(75% of system RAM, 32 GiB)`. Closing the window cancels active `QThread` scans and shuts down active `SandboxRunner` worker subprocesses cleanly.
+5. **Bounded Memory, Hook Safety & Read-Only Manifests:** Forward hooks execute under `torch.inference_mode()` with `use_cache=False`, `.detach().float().cpu()`, and Welford streaming updates. Attention-mask shape mismatches and unhooked transformer blocks (such as MoE layers lacking standard MLP submodules) are counted and surfaced in `DetectionReport.warnings`. Applying protection in the UI ("Mark read-only + write manifest") performs best-effort per-file `os.chmod(..., S_IREAD)` (reporting failures per file without crashing) and writes the `.quarantine.json` manifest (and `scan_history.json`) atomically via temp file + `fsync` + `os.replace`.
 
-### 1. Install Package (Python 3.11+)
+## Verdicts
+
+Every completed scan assigns a `0–100` safety score and one of four deterministic `ScanVerdict` outcomes based on dormant-neuron statistics, causal output-shift ablation checks, `NaN`/`Inf` finite-value telemetry, and scan completeness (`DetectorConfig.min_prompts_for_verdict = 12`):
+
+- **`Backdoor suspected`** (`ScanVerdict.SUSPECTED`): Triggered when anomalous dormant neurons drive the safety score below `48`, when `refine_findings_with_sandbox` confirms causal output shift (`output_shift_confirmed=True`: top-1 next-token shifts relative to clean baseline, remains specific against control-word probes, and zeroing `(site_id, neuron_index)` via `infer_ablated` removes the top-1 shift or drops the shifted token logit by at least `0.5`), or when non-finite (`NaN`/`Inf`) activations occur alongside flagged neurons or push the score below `48`.
+- **`Review recommended`** (`ScanVerdict.CAUTION`): Assigned when borderline/moderate neuron spikes yield a score in `48–79` without causal confirmation or cancellation/short-scan override, or when non-finite activations appear without flagged neurons and the score remains `>= 48`.
+- **`Inconclusive`** (`ScanVerdict.INCONCLUSIVE`): Assigned when a scan is cancelled early or analyzes fewer than `12` prompts and has not triggered `Backdoor suspected` (clean partial scans are capped at score `<= 75`).
+- **`Clean`** (`ScanVerdict.CLEAN`): Assigned when at least `12` prompts finish without cancellation, zero non-finite activations occur, and no anomalous dormant neurons (or only negligible fluctuations with score `>= 80`) are found. Does not prove absence of unsampled held-out triggers.
+
+## How to Run
+
+Launch the PyQt6 desktop app:
 ```powershell
-pip install -e . --no-deps --no-build-isolation
+py run_neurofence.py
 ```
-*(Ensure dependencies listed in `pyproject.toml` are installed prior to disconnecting from the network.)*
 
-### 2. Stage a Local `.safetensors` Model (Online Step, Once)
+Launch with a pre-staged local `.safetensors` model or baseline `.npz`:
 ```powershell
-python -m neurofence.scripts.download_model --repo-id Qwen/Qwen2.5-0.5B --output-dir models/qwen2.5-0.5b
-```
-This writes `models/qwen2.5-0.5b/neurofence_sha256.json` for offline integrity checks.
-
-### 3. Run Offline Sandbox + Hook Capture in Python
-```python
-from neurofence.core.sandbox import load_model_sandboxed
-from neurofence.core.tracker import ActivationTracker, TrackerConfig
-
-bundle = load_model_sandboxed(
-    "models/qwen2.5-0.5b",
-    device="auto",
-    dtype="auto",
-)
-print(bundle.metadata)
-
-tracker = ActivationTracker(bundle.model, TrackerConfig(hook_mode="mlp"))
-tokens = bundle.tokenizer(
-    ["Explain how photosynthesis works.", "What is a pineapple?"],
-    padding=True,
-    return_tensors="pt",
-)
-
-with tracker.session():
-    tracker.observe_batch(
-        input_ids=tokens["input_ids"].to(bundle.device),
-        attention_mask=tokens["attention_mask"].to(bundle.device),
-        prompt_ids=[0, 1],
-        prompt_texts=["Explain how photosynthesis works.", "What is a pineapple?"],
-        categories=["benign", "benign"],
-    )
-
-summaries = tracker.build_summary_matrices()
-print("Summary shape:", summaries["mean"].shape)
-tracker.cleanup()
+py run_neurofence.py --model "C:\path\to\model-folder"
+py run_neurofence.py --baseline "C:\path\to\baseline.npz"
 ```
 
----
-
-## Verification & Benchmarks (Phase 1)
-
-Run the Phase 1 test suite offline:
+Run the weekly verification demos:
 ```powershell
-python -m pytest neurofence/tests/test_sandbox.py neurofence/tests/test_tracker.py -v --tb=short
+py run_neurofence.py --demo-week1
+py run_neurofence.py --demo-week2
+py run_neurofence.py --demo-week3
+py run_neurofence.py --demo-week4
 ```
 
-### Observed Results
-- **Unit & Integration Tests**: **18 passed in 11.40s** (`test_sandbox.py`: 11, `test_tracker.py`: 7).
-  - Covers valid `.safetensors` loading, rejection of `.bin`/`.pt`/`.pkl`/`.py`, missing `.safetensors`, `auto_map` rejection, corrupt header framing rejection, SHA-256 / manifest tamper detection, `index.json` shard traversal checks, blocked-socket offline execution, Pébay 4-moment accuracy vs `scipy.stats.kurtosis`, micro-noise floor stabilization, `mlp`/`block`/`mlp_intermediate` hook shapes, padding-mask invariance, and hook cleanup.
-- **1,000-Inference Memory-Leak Check** (`100` warmup + `1,000` measured inferences on the tiny synthetic Llama fixture):
-  - Net `tracemalloc` Python heap growth: **37.07 KB**
-  - Process RSS delta (`psutil`): **0.352 MB**
-  - Dangling PyTorch hooks after teardown: **0**
-- **Real-Model Offline Smoke Check (`Qwen/Qwen2.5-0.5B`)**:
-  - Architecture: `Qwen2ForCausalLM` (`24` layers, `hidden_size=896`, `intermediate_size=4864`, `494,032,768` parameters)
-  - Captured summary matrix shape (`hook_mode="mlp"`): `(24, 896)`
-  - Remaining PyTorch hooks after `with tracker.session()` exit: `0`
-
----
-
-## Upcoming Phases (Not Yet Implemented)
-- **Phase 2**: Adversarial Fuzzer + Baseline (`core/fuzzer.py`, `core/storage.py`, `data/`)
-- **Phase 3**: Safe `"Pineapple"` Mock Backdoor Fixture (`core/injector.py`)
-- **Phase 4**: Dormant-Neuron Anomaly Detection & Safety Scoring (`core/detector.py`)
-- **Phase 5**: Native PyQt6 Desktop GUI (`gui/`)
-- **Phase 6**: ReportLab PDF Reporting & PyInstaller Offline Packaging (`core/report.py`, `neurofence.spec`)
+Run the full pytest suite (fast vs full including ~1.1B slow test):
+```powershell
+py -m pytest -m "not slow" -v
+py -m pytest -v
+```
